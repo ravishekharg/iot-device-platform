@@ -38,6 +38,8 @@ GROUP = os.environ.get("SHARE_GROUP", "ingest")
 
 def route(topic: str, payload: bytes) -> tuple[str, str, dict] | None:
     """Map an MQTT message to (kafka topic, key, record). Returns None for unknown topics."""
+    # Topic layout: devices/<device id>/<kind>. The broker's ACL only lets a device publish under its OWN id, so the
+    # id taken from the topic is authenticated; an id inside the payload could be forged, so it is overwritten.
     parts = topic.split("/")
     if len(parts) < 3 or parts[0] != "devices":
         return None
@@ -81,12 +83,18 @@ async def main() -> None:
                                       username=os.environ.get("MQTT_USERNAME", "ingest"),
                                       password=os.environ.get("MQTT_PASSWORD", "ingest-lab-only"),
                                       clean_start=False, properties=props) as client:
+                # $share/<group>/: every replica subscribes with the same group, and the broker hands each message
+                # to ONE of them (load balancing). clean_start=False + session expiry keep messages queued for us
+                # while this replica restarts.
                 for t in ("devices/+/telemetry", "devices/+/status", "devices/+/commands/ack"):
                     await client.subscribe(f"$share/{GROUP}/{t}", qos=1)
                 log.info("subscribed as %s in share group %s", client_id, GROUP)
                 pending: list[asyncio.Future] = []
                 last_flush = time.monotonic()
 
+                # Pipelining: producer.send() returns a Future at once and the producer batches records in the
+                # background. We keep the Futures and await them in groups (every 500 messages or 250 ms), so one
+                # slow acknowledgement doesn't stall every message behind it.
                 async def flush():
                     nonlocal pending, last_flush
                     if pending:
@@ -108,6 +116,7 @@ async def main() -> None:
                         ERRORS.labels("unknown_topic").inc()
                         continue
                     topic, key, record = routed
+                    # key = device id: Kafka hashes the key to a partition, so one device's messages stay in order
                     pending.append(await producer.send(topic, record, key=key))   # queued, not yet acknowledged
                     MESSAGES.labels(topic).inc()
                     if len(pending) >= 500 or time.monotonic() - last_flush > 0.25:

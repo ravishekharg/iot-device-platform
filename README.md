@@ -109,3 +109,5 @@ a wider first-retry window and connection-rate limits at the broker (see
 | Kubernetes manifests | Rendered and schema-validated; **not yet deployed to a cluster** |
 | Device identity at the broker | Every MQTT client authenticates (devices with a per-device secret, services as their own users) and a device may only use its own topics; `scripts/acl-test.sh` in CI: anonymous and wrong-password clients refused, a reading published on another device's topic never reaches PostgreSQL, another device's commands never delivered to it (Mosquitto grants the subscription and enforces read at delivery) |
 | Not modelled | DTLS, LwM2M bootstrap and firmware update, real sleep in queue mode, broker TLS (listed in [docs/protocols.md](docs/protocols.md)) |
+
+Code walkthrough for explaining it: [`docs/code-walkthrough.md`](docs/code-walkthrough.md).

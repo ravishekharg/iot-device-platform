@@ -88,6 +88,8 @@ class Bridge:
     async def handle(self, name: str, data: dict) -> None:
         EVENTS.labels(name).inc()
         if name == "REGISTRATION":
+            # run in the background: it makes several CoAP round trips to a possibly sleepy device, and the event
+            # stream must keep flowing meanwhile (a reconnect storm sends hundreds of registrations at once)
             asyncio.create_task(self.on_registration(data))
         elif name == "NOTIFICATION":
             record = notification_to_telemetry(data)
@@ -126,6 +128,8 @@ async def main() -> None:
                 async with http.stream("GET", f"{LESHAN}/event", headers={"Accept": "text/event-stream"}) as stream:
                     log.info("connected to Leshan event stream")
                     lines: list[str] = []
+                    # SSE framing: an event is several "field: value" lines ended by a BLANK line, so collect lines
+                    # until the blank one, then parse the whole event
                     async for line in stream.aiter_lines():
                         if line:
                             lines.append(line)

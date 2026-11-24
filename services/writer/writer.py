@@ -44,6 +44,8 @@ async def write_batch(conn: asyncpg.Connection, batch: list) -> None:
             events.append(rec)
         elif msg.topic == "command-acks":
             acks.append((rec.get("id"), rec.get("result"), ts(rec["ts"])))
+    # One transaction per batch: either every row of the batch is written or none is, so the offset commit that
+    # follows always matches what is really in the database.
     async with conn.transaction():
         if telemetry:
             await conn.executemany(
@@ -52,6 +54,7 @@ async def write_batch(conn: asyncpg.Connection, batch: list) -> None:
             await conn.executemany(
                 """INSERT INTO devices (device_id, protocol, status, last_seen) VALUES ($1, $2, 'online', $3)
                    ON CONFLICT (device_id) DO UPDATE SET last_seen = GREATEST(devices.last_seen, EXCLUDED.last_seen)""",
+                # GREATEST: a replayed or out-of-order old message can never move last_seen backwards
                 [(t[0], t[5], t[1]) for t in telemetry])
             ROWS.labels("telemetry").inc(len(telemetry))
         for e in events:
@@ -59,6 +62,8 @@ async def write_batch(conn: asyncpg.Connection, batch: list) -> None:
                 """INSERT INTO devices (device_id, protocol, status, last_seen, firmware, model, registered_at)
                    VALUES ($1, $2, $3, $4::timestamptz, $5, $6, CASE WHEN $7::boolean THEN $4::timestamptz END)
                    ON CONFLICT (device_id) DO UPDATE SET
+                     -- upsert: first event creates the device row, later ones update it; COALESCE keeps known values
+                     -- when an event doesn't carry them (e.g. a "seen" event has no firmware)
                      status = EXCLUDED.status,
                      last_seen = GREATEST(devices.last_seen, EXCLUDED.last_seen),
                      firmware = COALESCE(EXCLUDED.firmware, devices.firmware),
@@ -70,6 +75,7 @@ async def write_batch(conn: asyncpg.Connection, batch: list) -> None:
             ROWS.labels("devices").inc(len(events))
         if acks:
             await conn.executemany(
+                # "AND acknowledged_at IS NULL": only the first ack counts, so a duplicate (replayed) ack is a no-op
                 "UPDATE commands SET result = $2, acknowledged_at = $3 WHERE id::text = $1 AND acknowledged_at IS NULL", acks)
             ROWS.labels("commands").inc(len(acks))
 
@@ -97,6 +103,7 @@ async def main() -> None:
                 async with pool.acquire() as conn:
                     await write_batch(conn, batch)
                 await consumer.commit()   # only after the rows are safely in the database
+            # lag = newest offset in the partition (high-water mark) - our position: messages waiting to be written
             for tp in consumer.assignment():
                 end = consumer.highwater(tp)
                 if end is not None:
